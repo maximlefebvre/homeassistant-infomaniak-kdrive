@@ -63,11 +63,17 @@ def _write_spool(handle, data: bytes) -> None:
     handle.write(data)
 
 
-def _read_spool_chunk(handle, size: int, digest):
-    """Read one chunk, feed the whole-file digest, and hash the chunk itself."""
-    data = handle.read(size)
-    digest.update(data)
-    return data, hashlib.sha256(data).hexdigest() if data else None
+def _read_spool_chunk_into(handle, buf: bytearray, digest):
+    """Read one chunk into a reused buffer, feed the whole-file digest, and hash the chunk itself.
+
+    Returns (bytes_read, chunk_hash); (0, None) at end of file.
+    """
+    n = handle.readinto(buf)
+    if not n:
+        return 0, None
+    view = memoryview(buf)[:n]
+    digest.update(view)
+    return n, hashlib.sha256(view).hexdigest()
 
 
 def _close_spool(handle) -> None:
@@ -433,14 +439,23 @@ class KDriveClient:
                         # 5 MiB read plus its sha256 is far too slow to run on
                         # the event loop, once per chunk, for a whole archive.
                         handle = await self._io(_open_spool, tmp_path, "rb")
+                        # One buffer reused for every chunk instead of a fresh
+                        # 5 MiB allocation per chunk: allocating in executor
+                        # threads and freeing on the event loop made the
+                        # process grow by ~1 GiB on large archives (issue #13).
+                        # Safe because each chunk is fully sent, and its
+                        # response awaited, before the next read overwrites it.
+                        reuse_buf = bytearray(chunk_size)
                         try:
                             while True:
-                                buf, buf_hash = await self._io(
-                                    _read_spool_chunk, handle, chunk_size, sha256_file
+                                n, buf_hash = await self._io(
+                                    _read_spool_chunk_into, handle, reuse_buf, sha256_file
                                 )
-                                if not buf:
+                                if not n:
                                     break
-                                yield buf, buf_hash
+                                # Full chunk: send the buffer as is. Last
+                                # (partial) chunk: a view, no copy.
+                                yield (reuse_buf if n == chunk_size else memoryview(reuse_buf)[:n]), buf_hash
                         finally:
                             await self._io(_close_spool, handle)
 
